@@ -1,0 +1,11 @@
+# Week 1
+pyserial>=3.5
+# Week 2
+ultralytics>=8.3
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9
+requests>=2.31
+# Week 4 (dashboard)
+streamlit>=1.33
+plotly>=5.20

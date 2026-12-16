@@ -1,0 +1,21 @@
+{
+  "serial_port": "COM13",
+  "baud_rate": 9600,
+  "api_url": "http://127.0.0.1:8000",
+  "camera_index": 0,
+  "show_window": true,
+
+  "occupied_frames": 3,
+  "vacancy_seconds": 10,
+  "ldr_dark_below": 400,
+  "ldr_bright_above": 450,
+  "ldr_led_compensation": 200,
+  "temp_hot_at": 20.0,
+  "temp_cool_below": 19.0,
+
+  "ai_timeout_seconds": 30,
+  "api_request_timeout": 2.0,
+  "cycle_seconds": 0.25,
+  "log_every_seconds": 1.0,
+  "database": "../logs/smart_classroom.db"
+}

@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# PyInstaller build output (Week 4 deployment)
+build/
+dist/
+*.spec
+
+# SQLite runtime data — the logs/ folder is kept by logs/.gitkeep,
+# but the live database and its WAL side-files are not committed.
+logs/*.db
+logs/*.db-wal
+logs/*.db-shm
+logs/*.db-journal
+
+# CSV exports generated for the report
+logs/*.csv
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
