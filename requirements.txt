@@ -9,3 +9,5 @@ requests>=2.31
 # Week 4 (dashboard)
 streamlit>=1.33
 plotly>=5.20
+# Week 4 (packaging the controller as a .exe)
+pyinstaller>=6.0

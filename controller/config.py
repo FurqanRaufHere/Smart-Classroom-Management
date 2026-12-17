@@ -29,9 +29,15 @@ DEFAULTS = {
 }
 
 
+def is_frozen():
+    """True when running as the PyInstaller-built .exe."""
+    return getattr(sys, "frozen", False)
+
+
 def base_dir():
-    # When packaged with PyInstaller (Week 5) use the folder of the .exe
-    if getattr(sys, "frozen", False):
+    # When packaged with PyInstaller use the folder that holds the .exe,
+    # otherwise the folder that holds this source file.
+    if is_frozen():
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
 
@@ -44,7 +50,19 @@ def load_config(path=None):
             cfg.update(json.load(f))
     else:
         print(f"[config] {path} not found, using defaults")
-    # make the database path relative to the config folder
-    if not os.path.isabs(cfg["database"]):
-        cfg["database"] = os.path.normpath(os.path.join(base_dir(), cfg["database"]))
+    # Resolve the database path.
+    #  * Absolute path in config.json -> used as-is.
+    #  * Running as the .exe        -> always <folder of the .exe>\logs\<name>,
+    #                                  so the log folder sits next to the .exe.
+    #  * Running from source        -> relative to this controller/ folder
+    #                                  (e.g. ../logs/smart_classroom.db), exactly
+    #                                  as before.
+    db = cfg["database"]
+    if os.path.isabs(db):
+        pass
+    elif is_frozen():
+        db = os.path.join(base_dir(), "logs", os.path.basename(db))
+    else:
+        db = os.path.normpath(os.path.join(base_dir(), db))
+    cfg["database"] = db
     return cfg
