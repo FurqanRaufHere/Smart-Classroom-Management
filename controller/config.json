@@ -1,5 +1,5 @@
 {
-  "serial_port": "COM13",
+  "serial_port": "COM15",
   "baud_rate": 9600,
   "api_url": "http://127.0.0.1:8000",
   "camera_index": 0,
