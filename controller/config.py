@@ -21,6 +21,10 @@ DEFAULTS = {
     "cycle_seconds": 0.25,
     "log_every_seconds": 1.0,
     "database": "../logs/smart_classroom.db",
+    # Assumed power draw of the devices, used by the dashboard's energy-saved
+    # estimate (classroom light bank + ceiling fan). Edit for your hardware.
+    "led_watts": 40.0,
+    "fan_watts": 75.0,
 }
 
 

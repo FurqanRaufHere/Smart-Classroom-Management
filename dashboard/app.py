@@ -14,12 +14,16 @@ Then a browser tab opens at http://localhost:8501 .
 
 The page has two sections, chosen in the left sidebar:
   * "Live monitor"  - the newest reading, refreshing itself every 2 seconds.
-  * "History"       - charts and downloads over a time range (added in Week 4, part 2).
+  * "History"       - charts, analytics and CSV downloads over a time range.
 """
+import json
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 # ---------------------------------------------------------------------------
@@ -101,6 +105,100 @@ def reading_age_seconds(row):
 
 
 # ---------------------------------------------------------------------------
+# history data access (used by the History page)
+# ---------------------------------------------------------------------------
+CONTROLLER_CONFIG = os.path.join(PROJECT_ROOT, "controller", "config.json")
+DEFAULT_LED_WATTS = 40.0
+DEFAULT_FAN_WATTS = 75.0
+
+# The time ranges offered by the picker. None means "no time filter" (all rows).
+RANGES = {
+    "Last 15 minutes": timedelta(minutes=15),
+    "Last 1 hour": timedelta(hours=1),
+    "Last 24 hours": timedelta(hours=24),
+    "All": None,
+}
+
+
+def load_controller_config():
+    """Read controller/config.json as a dict (empty dict if missing/unreadable)."""
+    try:
+        with open(CONTROLLER_CONFIG, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def load_watts():
+    """led_watts / fan_watts from controller/config.json (with defaults)."""
+    cfg = load_controller_config()
+    try:
+        led = float(cfg.get("led_watts", DEFAULT_LED_WATTS))
+    except (ValueError, TypeError):
+        led = DEFAULT_LED_WATTS
+    try:
+        fan = float(cfg.get("fan_watts", DEFAULT_FAN_WATTS))
+    except (ValueError, TypeError):
+        fan = DEFAULT_FAN_WATTS
+    return led, fan
+
+
+def read_df(table, where="", params=()):
+    """
+    Read a whole table (optionally filtered) into a pandas DataFrame, read-only.
+
+    Returns None if the database or table is missing, so callers can show a
+    friendly message instead of crashing.
+    """
+    path = db_path()
+    if not os.path.exists(path):
+        return None
+    try:
+        conn = connect_readonly(path)
+        try:
+            query = f"SELECT * FROM {table} {where} ORDER BY id"
+            df = pd.read_sql_query(query, conn, params=params)
+        finally:
+            conn.close()
+    except Exception:          # missing table, locked file, bad SQL, etc.
+        return None
+    return df
+
+
+def on_seconds(df, col, cap=5.0):
+    """
+    Total seconds a device (light_state / fan_state) was ON.
+
+    We add up the gaps between consecutive readings where the device was on.
+    A gap longer than `cap` seconds means the controller was stopped, so we
+    don't count that as "on" time.
+    """
+    if len(df) < 2:
+        return 0.0
+    ts = df["ts"].to_numpy(dtype="datetime64[ns]")
+    state = df[col].fillna(0).to_numpy()
+    gaps = (ts[1:] - ts[:-1]) / np.timedelta64(1, "s")
+    on = state[:-1].astype(bool) & (gaps > 0) & (gaps <= cap)
+    return float(gaps[on].sum())
+
+
+def on_intervals(df, col, limit=400):
+    """List of (start, end) datetimes where the device was continuously ON."""
+    state = df[col].fillna(0).astype(int).to_numpy()
+    ts = df["ts"].to_numpy()
+    intervals, start = [], None
+    for i, v in enumerate(state):
+        if v and start is None:
+            start = ts[i]
+        elif not v and start is not None:
+            intervals.append((start, ts[i]))
+            start = None
+    if start is not None:
+        intervals.append((start, ts[-1]))
+    return intervals[:limit]
+
+
+# ---------------------------------------------------------------------------
 # small formatting helpers
 # ---------------------------------------------------------------------------
 def num(value, suffix="", digits=None):
@@ -141,9 +239,14 @@ def render_live():
         return
 
     age = reading_age_seconds(row)
+    stale = age is not None and age > STALE_WARN_SECONDS
+
+    light_on = bool(row.get("light_state"))
+    fan_on = bool(row.get("fan_state"))
+    occupied = bool(row.get("occupied"))
 
     # --- controller-stopped warning -------------------------------------
-    if age is not None and age > STALE_WARN_SECONDS:
+    if stale:
         st.error(
             f"⚠️ The newest reading is **{age:.0f} seconds old**. "
             "The controller does not look like it is running "
@@ -151,30 +254,44 @@ def render_live():
         )
 
     # --- online / offline status strip ----------------------------------
-    arduino_online = bool(row.get("arduino_online"))
-    ai_online = bool(row.get("ai_online"))
+    # When the data is stale we can't trust the online flags (they are only
+    # as fresh as the last reading), so we show grey UNKNOWN instead.
+    def status_pill(name, is_online):
+        if stale:
+            return f"**{name}** " + badge("UNKNOWN", GREY)
+        if is_online:
+            return f"**{name}** " + badge("ONLINE", GREEN)
+        return f"**{name}** " + badge("OFFLINE", RED)
+
     c1, c2 = st.columns(2)
-    with c1:
-        st.markdown(
-            "**Arduino** " + badge("ONLINE", GREEN) if arduino_online
-            else "**Arduino** " + badge("OFFLINE", RED),
-            unsafe_allow_html=True,
-        )
-    with c2:
-        st.markdown(
-            "**AI service** " + badge("ONLINE", GREEN) if ai_online
-            else "**AI service** " + badge("OFFLINE", RED),
-            unsafe_allow_html=True,
-        )
+    c1.markdown(status_pill("Arduino", bool(row.get("arduino_online"))), unsafe_allow_html=True)
+    c2.markdown(status_pill("AI service", bool(row.get("ai_online"))), unsafe_allow_html=True)
 
     st.divider()
 
     # --- current sensor readings ----------------------------------------
     st.subheader("Current readings")
     s1, s2, s3 = st.columns(3)
-    s1.metric("Light (LDR)", num(row.get("ldr")))
+    s1.metric("Light (raw LDR)", num(row.get("ldr")))
     s2.metric("Temperature", num(row.get("temperature"), " °C", digits=1))
     s3.metric("Humidity", num(row.get("humidity"), " %", digits=0))
+
+    # The rule uses an "effective" LDR: while the lights are on they shine on
+    # the sensor, so the controller subtracts ldr_led_compensation first.
+    raw_ldr = row.get("ldr")
+    comp = load_controller_config().get("ldr_led_compensation", 0) or 0
+    if raw_ldr is None:
+        st.caption("LDR used by the rule: – (no reading)")
+    elif light_on and comp:
+        st.caption(
+            f"LDR used by the rule: **{raw_ldr - comp}**  =  raw {raw_ldr} − {comp} "
+            f"(the lights are ON, so their glow on the sensor is subtracted)"
+        )
+    else:
+        st.caption(
+            f"LDR used by the rule: **{raw_ldr}** (same as raw — "
+            "nothing subtracted while the lights are off)"
+        )
 
     # --- AI output ------------------------------------------------------
     st.subheader("AI detection")
@@ -187,20 +304,16 @@ def render_live():
     # --- device status --------------------------------------------------
     st.subheader("Devices")
     d1, d2 = st.columns(2)
-    light_on = bool(row.get("light_state"))
-    fan_on = bool(row.get("fan_state"))
-    with d1:
-        st.markdown(
-            "💡 **Lights** &nbsp; " + badge("ON", GREEN) if light_on
-            else "💡 **Lights** &nbsp; " + badge("OFF", GREY),
-            unsafe_allow_html=True,
-        )
-    with d2:
-        st.markdown(
-            "🌀 **Fan** &nbsp; " + badge("ON", GREEN) if fan_on
-            else "🌀 **Fan** &nbsp; " + badge("OFF", GREY),
-            unsafe_allow_html=True,
-        )
+    d1.markdown(
+        "💡 **Lights** &nbsp; " + badge("ON", GREEN) if light_on
+        else "💡 **Lights** &nbsp; " + badge("OFF", GREY),
+        unsafe_allow_html=True,
+    )
+    d2.markdown(
+        "🌀 **Fan** &nbsp; " + badge("ON", GREEN) if fan_on
+        else "🌀 **Fan** &nbsp; " + badge("OFF", GREY),
+        unsafe_allow_html=True,
+    )
 
     # --- the decision and why -------------------------------------------
     st.subheader("Decision")
@@ -209,13 +322,145 @@ def render_live():
     st.info(row.get("reason") or "No reason recorded for this reading.")
 
     # --- footer ---------------------------------------------------------
-    occupied = bool(row.get("occupied"))
     st.caption(
         f"Room: {'OCCUPIED' if occupied else 'empty'}   ·   "
         f"reading #{row.get('id')}   ·   "
         f"written {row.get('timestamp')}   ·   "
         f"{'' if age is None else f'{age:.1f} s ago'}"
     )
+
+
+# ---------------------------------------------------------------------------
+# the history page
+# ---------------------------------------------------------------------------
+def render_history():
+    # --- time-range picker ----------------------------------------------
+    label = st.radio("Time range", list(RANGES), index=1, horizontal=True)
+    delta = RANGES[label]
+    if delta is None:
+        where, params = "", ()
+    else:
+        cutoff = (datetime.now() - delta).strftime(TIMESTAMP_FORMAT)
+        where, params = "WHERE timestamp >= ?", (cutoff,)
+
+    readings = read_df("readings", where, params)
+    events = read_df("events", where, params)
+
+    # --- missing / empty database --------------------------------------
+    if readings is None:
+        st.warning(
+            "Database not found yet. Run the controller at least once to create it."
+        )
+        st.caption(f"Looking in: {db_path()}")
+        return
+    if readings.empty:
+        st.info(
+            f"No readings in the selected range (**{label}**). "
+            "Pick a wider range, or run the controller to collect data."
+        )
+        return
+
+    readings["ts"] = pd.to_datetime(readings["timestamp"], errors="coerce")
+    readings = readings.dropna(subset=["ts"])
+    if events is None:
+        events = pd.DataFrame(columns=["timestamp", "device", "action", "reason", "ack_ms"])
+
+    # --- summary numbers ------------------------------------------------
+    st.subheader("Summary")
+    led_w, fan_w = load_watts()
+    total = len(readings)
+    occ_pct = 100.0 * readings["occupied"].fillna(0).astype(bool).sum() / total
+    light_sec = on_seconds(readings, "light_state")
+    fan_sec = on_seconds(readings, "fan_state")
+    span_sec = (readings["ts"].iloc[-1] - readings["ts"].iloc[0]).total_seconds()
+    span_sec = max(span_sec, 0.0)
+
+    # Always-on baseline: lights + fan run for the WHOLE period shown.
+    # Saved energy = (baseline on-time − actual on-time) × wattage.
+    saved_wh = (led_w * max(0.0, span_sec - light_sec)
+                + fan_w * max(0.0, span_sec - fan_sec)) / 3600.0
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Time occupied", f"{occ_pct:.0f} %")
+    m2.metric("Lights on", f"{light_sec / 60:.1f} min")
+    m3.metric("Fan on", f"{fan_sec / 60:.1f} min")
+    m4.metric("Energy saved", f"{saved_wh:.1f} Wh")
+    st.caption(
+        f"Assumption: an always-on system would run the lights and fan for the "
+        f"entire {span_sec / 60:.1f} min shown. Savings = that baseline minus the "
+        f"measured on-time, at **{led_w:.0f} W** lights and **{fan_w:.0f} W** fan "
+        f"(set `led_watts` / `fan_watts` in controller/config.json)."
+    )
+
+    st.divider()
+
+    # --- chart A: LDR + temperature, shaded where devices were ON -------
+    st.subheader("Light & temperature over time")
+    figA = go.Figure()
+    figA.add_trace(go.Scatter(x=readings["ts"], y=readings["ldr"],
+                              name="LDR (0–1023)", line=dict(color="#2c7fb8")))
+    figA.add_trace(go.Scatter(x=readings["ts"], y=readings["temperature"],
+                              name="Temp (°C)", yaxis="y2", line=dict(color="#e6550d")))
+    for start, end in on_intervals(readings, "light_state"):
+        figA.add_vrect(x0=start, x1=end, fillcolor="#f1c40f", opacity=0.15,
+                       line_width=0, layer="below")
+    for start, end in on_intervals(readings, "fan_state"):
+        figA.add_vrect(x0=start, x1=end, fillcolor="#1a9641", opacity=0.12,
+                       line_width=0, layer="below")
+    figA.update_layout(
+        height=360, margin=dict(l=10, r=10, t=10, b=10),
+        legend=dict(orientation="h", y=1.1),
+        xaxis=dict(title=None),
+        yaxis=dict(title="LDR"),
+        yaxis2=dict(title="°C", overlaying="y", side="right"),
+    )
+    st.plotly_chart(figA, use_container_width=True)
+    st.caption("Yellow band = lights ON, green band = fan ON.")
+
+    # --- chart B: people + occupied -------------------------------------
+    st.subheader("Occupancy over time")
+    figB = go.Figure()
+    figB.add_trace(go.Scatter(x=readings["ts"], y=readings["person_count"],
+                              name="People in view", line_shape="hv",
+                              line=dict(color="#762a83"), connectgaps=False))
+    for start, end in on_intervals(readings, "occupied"):
+        figB.add_vrect(x0=start, x1=end, fillcolor="#31a354", opacity=0.13,
+                       line_width=0, layer="below")
+    figB.update_layout(
+        height=320, margin=dict(l=10, r=10, t=10, b=10),
+        legend=dict(orientation="h", y=1.1),
+        yaxis=dict(title="people", rangemode="tozero"),
+    )
+    st.plotly_chart(figB, use_container_width=True)
+    st.caption("Green band = room counted as OCCUPIED.")
+
+    st.divider()
+
+    # --- recent events + average ACK latency ----------------------------
+    st.subheader("Recent events")
+    if events.empty:
+        st.info("No events in this range.")
+    else:
+        ev = events.copy()
+        ev["command"] = ev["device"].astype(str) + " " + ev["action"].astype(str)
+        if "ack_ms" in ev.columns and ev["ack_ms"].notna().any():
+            avg_ack = ev["ack_ms"].dropna().mean()
+            st.metric("Average ACK latency", f"{avg_ack:.0f} ms")
+        show = ev[["timestamp", "command", "reason", "ack_ms"]].tail(50).iloc[::-1]
+        st.dataframe(show, use_container_width=True, hide_index=True)
+
+    # --- CSV downloads --------------------------------------------------
+    st.subheader("Download logs (selected range)")
+    safe = label.lower().replace(" ", "_")
+    readings_csv = readings.drop(columns=["ts"]).to_csv(index=False).encode("utf-8")
+    events_csv = events.to_csv(index=False).encode("utf-8")
+    cL, cR = st.columns(2)
+    cL.download_button("⬇ Readings CSV", readings_csv,
+                       file_name=f"readings_{safe}.csv", mime="text/csv",
+                       use_container_width=True)
+    cR.download_button("⬇ Events CSV", events_csv,
+                       file_name=f"events_{safe}.csv", mime="text/csv",
+                       use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
@@ -235,8 +480,8 @@ def main():
         # so the whole page does not flicker.
         live_fragment()
     else:
-        st.subheader("History")
-        st.info("The History section is added in Week 4, part 2.")
+        st.caption("History — charts, analytics and CSV downloads.")
+        render_history()
 
 
 @st.fragment(run_every=2.0)
