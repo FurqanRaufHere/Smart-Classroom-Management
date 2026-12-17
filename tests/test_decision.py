@@ -15,7 +15,13 @@ HOT, COOL = 29.0, 25.0
 
 
 def make():
-    return FusionLogic(dict(DEFAULTS))
+    # Pin the thresholds these tests assume, so they don't depend on whatever
+    # DEFAULTS happen to be set to for home testing (dark<400/bright>450,
+    # hot>=28/cool<27). DARK/BRIGHT/HOT/COOL above are chosen to match.
+    cfg = dict(DEFAULTS)
+    cfg.update(ldr_dark_below=400, ldr_bright_above=450,
+               temp_hot_at=28.0, temp_cool_below=27.0)
+    return FusionLogic(cfg)
 
 
 def run(logic, t, people, ldr, temp, lights_on=False):
@@ -109,6 +115,18 @@ def test_missing_temperature_means_fan_off():
     for i in range(3):
         lights, fan, _ = run(lg, i * 0.25, 1, DARK, None)
     assert lights and not fan
+
+
+def test_temperature_lost_turns_running_fan_off():
+    # Fan is ON because the room is hot, then the DHT11 value is lost (None):
+    # the fan must drop to its safe OFF state instead of holding the old value.
+    lg = make()
+    for i in range(3):
+        run(lg, i * 0.25, 1, BRIGHT, HOT)
+    assert run(lg, 1, 1, BRIGHT, HOT)[1] is True       # hot: fan on
+    assert run(lg, 2, 1, BRIGHT, None)[1] is False     # temp lost: fan off
+    lights, fan, reason = run(lg, 3, 1, BRIGHT, None)
+    assert fan is False and "no temperature" in reason
 
 
 if __name__ == "__main__":

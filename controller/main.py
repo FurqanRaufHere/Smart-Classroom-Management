@@ -32,6 +32,27 @@ def log(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
+def log_transitions(db, prev, arduino_online, ai_online, temp_valid, cfg):
+    """Write an events row whenever Arduino / AI / temperature goes offline or
+    comes back, so the dashboard shows each failure and recovery."""
+    if prev["arduino"] is not None and prev["arduino"] != arduino_online:
+        db.log_event("arduino", "online" if arduino_online else "offline",
+                     "reconnected" if arduino_online
+                     else "unplugged / no sensor data")
+        log(f"[event] arduino {'online' if arduino_online else 'OFFLINE'}")
+    if prev["ai"] is not None and prev["ai"] != ai_online:
+        db.log_event("ai", "online" if ai_online else "offline",
+                     "detector responded" if ai_online
+                     else f"no response for {cfg['ai_timeout_seconds']} s: safe state")
+        log(f"[event] AI {'online' if ai_online else 'OFFLINE'}")
+    if prev["temp"] is not None and prev["temp"] != temp_valid:
+        db.log_event("sensor", "temp-ok" if temp_valid else "temp-lost",
+                     "DHT11 temperature available" if temp_valid
+                     else f"no valid temperature for {cfg['temp_timeout_seconds']} s: fan OFF")
+        log(f"[event] temperature {'ok' if temp_valid else 'LOST'}")
+    prev["arduino"], prev["ai"], prev["temp"] = arduino_online, ai_online, temp_valid
+
+
 def draw_preview(frame, result, sensors, lights, fan, reason, flags):
     if result:
         for det in result["detections"]:
@@ -77,6 +98,7 @@ def main():
     last_sent = {}           # cmd -> time, so a missing ACK doesn't flood the Arduino
     last_state = None
     last_status = 0.0
+    prev_flags = {"arduino": None, "ai": None, "temp": None}   # for transition logging
 
     try:
         while True:
@@ -88,15 +110,23 @@ def main():
             person_count = result["person_count"] if result else None
 
             # 2. sensors (latest valid values from the Arduino)
-            ldr, temp, hum = arduino.ldr, arduino.temp, arduino.hum
+            ldr, hum = arduino.ldr, arduino.hum
             online = arduino.online
 
             # 3. decide
             now = time.time()
+            # DHT11 safe state: after temp_timeout_seconds with no VALID
+            # temperature, treat it as unknown so the fan holds OFF instead of
+            # acting on a stale value.
+            temp = arduino.fresh_temp(cfg["temp_timeout_seconds"], now)
             want_light, want_fan, reason = logic.decide(now, person_count, ldr, temp,
                                                         lights_on=arduino.light_on)
+            ai_now = logic.ai_available(now)
             if not online:
                 reason = "Arduino offline: " + reason
+
+            # 3b. record offline/online transitions so they show on the dashboard
+            log_transitions(db, prev_flags, online, ai_now, temp is not None, cfg)
 
             # 4. act: only send a command when the Arduino's state is different
             if online:

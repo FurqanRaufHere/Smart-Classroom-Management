@@ -70,7 +70,10 @@ class FusionLogic:
         # in between: keep the previous state (hysteresis)
 
     def update_hot(self, temp):
+        # No valid temperature (DHT11 returned null for too long) -> safe
+        # state: force the fan OFF instead of acting on a stale reading.
         if temp is None:
+            self.hot = False
             return
         if temp >= self.cfg["temp_hot_at"]:
             self.hot = True

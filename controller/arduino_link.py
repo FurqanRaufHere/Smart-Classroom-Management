@@ -48,6 +48,8 @@ class ArduinoLink:
         self.fan_on = False
         self.last_reading_time = 0.0
         self.invalid_streak = {"ldr": 0, "temp": 0, "hum": 0}
+        # time.time() of the last VALID value for each sensor (0 = never)
+        self.last_valid = {"ldr": 0.0, "temp": 0.0, "hum": 0.0}
         self.events = queue.Queue()     # (kind, text) for the controller to log
 
     # ---------- public ----------
@@ -163,11 +165,27 @@ class ArduinoLink:
         elif "event" in msg:
             self.events.put(("arduino", msg["event"]))
 
+    def fresh_temp(self, timeout, now=None):
+        """
+        Temperature if a VALID one arrived within `timeout` seconds, else None.
+
+        The DHT11 sometimes returns null. We keep the last good value for a
+        short time, but after `timeout` seconds with nothing valid we report
+        None so the controller can hold the fan in its safe (OFF) state.
+        """
+        if self.temp is None:
+            return None
+        now = time.time() if now is None else now
+        if now - self.last_valid["temp"] > timeout:
+            return None
+        return self.temp
+
     def _accept(self, name, value, lo, hi):
         """Keep the value if valid, otherwise keep the last valid one."""
         if isinstance(value, (int, float)) and lo <= value <= hi:
             setattr(self, name, value)
             self.invalid_streak[name] = 0
+            self.last_valid[name] = time.time()
             return
         self.invalid_streak[name] += 1
         if self.invalid_streak[name] == INVALID_WARN_COUNT:

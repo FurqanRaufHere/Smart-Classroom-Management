@@ -14,6 +14,7 @@
   "temp_cool_below": 19.0,
 
   "ai_timeout_seconds": 30,
+  "temp_timeout_seconds": 30,
   "api_request_timeout": 2.0,
   "cycle_seconds": 0.25,
   "log_every_seconds": 1.0,
