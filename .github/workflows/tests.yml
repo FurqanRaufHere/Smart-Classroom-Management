@@ -1,0 +1,27 @@
+# Runs the tests that need no hardware (no Arduino, no webcam, no YOLO model)
+# on every push and pull request, so a broken change shows up as a red X.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: windows-latest          # the project runs on Windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install test dependencies
+        run: pip install pyserial pytest
+
+      - name: Run the no-hardware tests
+        run: >
+          python -m pytest -v
+          tests/test_decision.py
+          tests/test_reliability.py
+          tests/test_report_metrics.py
